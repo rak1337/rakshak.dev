@@ -1,0 +1,97 @@
+# Publishes rakshak.dev on GitHub Pages.
+# The site's source is private. Cloudflare builds every change and serves the result at origin.rakshak.dev,
+# a public copy of the public site. This workflow copies those files (listed in files.txt) and deploys them,
+# so this repository needs no secrets. The private repository starts it after each release; the schedule is a fallback.
+name: Publish rakshak.dev
+
+on:
+  schedule:
+    # Off the busy minutes (:00, :10 ...), when GitHub tends to drop scheduled runs.
+    - cron: "7,17,27,37,47,57 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Has the build changed?
+        id: check
+        run: |
+          set -eu
+          origin=$(curl -fsS --retry 3 "https://origin.rakshak.dev/version.json?t=$(date +%s)" | jq -r .build)
+          live=$(cat last-build.txt 2>/dev/null || echo none)
+          echo "origin=$origin, last published=$live"
+          echo "build=$origin" >> "$GITHUB_OUTPUT"
+          if [ "$origin" = "$live" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "go=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Copy the build from origin.rakshak.dev
+        if: steps.check.outputs.go == 'true'
+        run: |
+          set -eu
+          mkdir -p site
+          curl -fsS --retry 3 -o files.txt "https://origin.rakshak.dev/files.txt?t=$(date +%s)"
+          n=0
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            mkdir -p "site/$(dirname "$f")"
+            # -L: Cloudflare answers /index.html with a redirect to /, so follow it to the page itself
+            curl -fsSL --retry 3 -o "site/$f" "https://origin.rakshak.dev/$f"
+            [ -s "site/$f" ] || { echo "empty file: $f"; exit 1; }
+            n=$((n + 1))
+          done < files.txt
+          got=$(cd site && find . -type f | wc -l)
+          echo "listed $n files, copied $got"
+          [ "$n" -eq "$got" ] && [ "$n" -gt 20 ]
+          grep -q "${{ steps.check.outputs.build }}" site/version.json
+          grep -q "app-build" site/index.html
+          touch site/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.check.outputs.go == 'true'
+        with:
+          path: site
+
+      - id: deploy
+        if: steps.check.outputs.go == 'true'
+        uses: actions/deploy-pages@v4
+
+      # Records what was published. The commit also keeps this repository active, so GitHub keeps running the schedule.
+      - name: Record the published build
+        if: steps.check.outputs.go == 'true'
+        run: |
+          echo "${{ steps.check.outputs.build }}" > last-build.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add last-build.txt
+          git commit -m "Published ${{ steps.check.outputs.build }}" || exit 0
+          git push
+
+      # GitHub pauses scheduled workflows in a repository with no activity for 60 days; a monthly note prevents that.
+      - name: Stay active
+        if: steps.check.outputs.go != 'true'
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 30 * 86400 )) ]; then
+            date -u +%FT%TZ > last-checked.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+            git add last-checked.txt && git commit -m "Still checking for new builds" && git push
+          fi
